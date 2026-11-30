@@ -1,7 +1,16 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from app.gemini import ask_gemini
+from app.gemini import ask_gemini_async
+from app.tools import check_availability, get_services_and_prices
+
+import logging
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s | %(message)s",
+)
+logging.getLogger("app").setLevel(logging.DEBUG)
 
 app = FastAPI(
     title="Sahayak AI Agent Service",
@@ -23,9 +32,12 @@ async def health_check():
 
 
 @app.post("/chat")
-def chat(request: ChatRequest):
+async def chat(request: ChatRequest):
     try:
-        reply = ask_gemini(request.message)
+        reply = await ask_gemini_async(
+            request.message,
+            tools=[check_availability, get_services_and_prices],
+        )
     except Exception:
         raise HTTPException(
             status_code=502,

@@ -6,7 +6,10 @@ client = TestClient(main.app)
 
 
 def test_chat_returns_reply(monkeypatch):
-    monkeypatch.setattr(main, "ask_gemini", lambda prompt: "fake reply")
+    async def fake_ask(prompt, tools=None):
+        return "fake reply"
+
+    monkeypatch.setattr(main, "ask_gemini_async", fake_ask)
 
     response = client.post("/chat", json={"message": "hi"})
 
@@ -15,11 +18,13 @@ def test_chat_returns_reply(monkeypatch):
 
 
 def test_chat_returns_502_when_gemini_fails(monkeypatch):
-    def broken(prompt):
+    
+    async def broken(prompt, tools=None):          # NEW (correct)
         raise RuntimeError("gemini is down")
 
-    monkeypatch.setattr(main, "ask_gemini", broken)
+    monkeypatch.setattr(main, "ask_gemini_async", broken)   # NEW (correct)
 
     response = client.post("/chat", json={"message": "hi"})
 
-    assert response.status_code == 502
+    assert response.status_code == 502            
+
