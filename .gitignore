@@ -14,8 +14,6 @@ coverage/
 npm-debug.log*
 
 # Environment variables and secrets
-.env
-.env.*
 !.env.example
 
 # Logs
@@ -28,3 +26,4 @@ Thumbs.db
 
 # Editors
 .idea/
+config.bat
