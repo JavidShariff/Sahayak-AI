@@ -1,15 +1,22 @@
 import logging
-
+from app.agent_core.state import AgentState,AgentStopped
 from google import genai
 from google.genai import types
-
+from app.agent_core.output_filter import find_unsafe_content
+from app.agent_core.pii import mask_pii
+from app.agent_core.cost import estimate_cost_inr
 from app import config
+from app.agent_core.policy import SYSTEM_INSTRUCTION
 from app.retry import call_with_retries, call_with_retries_async, is_temporary_error
 from app.tool_runner import run_tool_calls
+from app.tools import READ_TOOLS
+
+READ_TOOL_NAMES = {tool.__name__ for tool in READ_TOOLS}
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 5
+MAX_TOKENS_PER_RUN = 10_000
 
 
 def shape(value) -> str:
@@ -53,13 +60,15 @@ def ask_gemini(prompt: str, tools: list | None = None) -> str:
     )
     return response.text
 
-
-async def ask_gemini_async(prompt: str, tools: list | None = None) -> str:
+async def ask_gemini_async(
+        prompt: str,
+        tools: list | None = None,
+        history: list[tuple[str, str]] | None = None,
+        ) -> str:
     if not config.GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is missing. Add it to your .env file.")
 
-    logger.debug("[1] START | prompt=%r | tools=%s", prompt, [t.__name__ for t in (tools or [])])
-
+    logger.debug("[1] START | prompt=%r | tools=%s", mask_pii(prompt), [t.__name__ for t in (tools or [])])
     client = genai.Client(
         api_key=config.GEMINI_API_KEY,
         http_options=types.HttpOptions(timeout=10000),
@@ -67,50 +76,132 @@ async def ask_gemini_async(prompt: str, tools: list | None = None) -> str:
     tool_by_name = {tool.__name__: tool for tool in (tools or [])}
     logger.debug("[2] tool_by_name | %s | keys=%s", shape(tool_by_name), list(tool_by_name))
 
-    settings = None
+    settings_args = {"system_instruction": SYSTEM_INSTRUCTION}
     if tools:
-        settings = types.GenerateContentConfig(
-            tools=tools,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        settings_args["tools"] = tools
+        settings_args["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+            disable=True
         )
+    settings = types.GenerateContentConfig(**settings_args)
 
-    contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
+    past_messages = [
+    types.Content(role=role, parts=[types.Part(text=text)])
+    for role, text in (history or [])]
+    state = AgentState(
+        goal=prompt,
+        messages= past_messages
+        + [types.Content(role="user", parts=[types.Part(text=prompt)])],
+        max_iterations=MAX_TOOL_ROUNDS,
+        max_tokens=MAX_TOKENS_PER_RUN,
+    )
 
-    for round_number in range(1, MAX_TOOL_ROUNDS + 1):
-        logger.debug("[3] ROUND %s | sending to Gemini | %s", round_number, describe(contents))
+    while state.next_iteration():
+        logger.debug("[3] ROUND %s | sending to Gemini | %s", state.iteration, describe(state.messages))
 
         response = await call_with_retries_async(
             lambda: client.aio.models.generate_content(
                 model=config.GEMINI_MODEL,
-                contents=contents,
+                contents=state.messages,
                 config=settings,
             ),
             should_retry=is_temporary_error,
         )
 
+        # Gemini reports token usage for this API request. Add it to the
+        # conversation total so one run cannot keep using the model forever.
+        usage = response.usage_metadata
+        if usage is None or usage.total_token_count is None:
+            raise RuntimeError("Gemini did not return token usage; cannot enforce the token budget.")
+        has_token_budget_left = state.record_token_usage(usage.total_token_count)
+        state.record_split_usage(usage.prompt_token_count, usage.candidates_token_count)
+        logger.debug(
+            "[usage] tokens_this_request=%s | tokens_this_run=%s | limit=%s",
+            usage.total_token_count,
+            state.tokens_used,
+            state.max_tokens,
+        )
+
         calls = response.function_calls or []
         logger.debug(
             "[4] ROUND %s | Gemini asked for %s tool(s) | %s",
-            round_number,
+            state.iteration,
             len(calls),
             [(c.name, c.args, shape(c.args)) for c in calls],
         )
         if not calls:
-            logger.debug("[5] ROUND %s | FINAL ANSWER | %r", round_number, response.text)
+            logger.info(
+                "Run finished | input=%s output=%s | est_cost_inr=%.4f",
+                state.input_tokens,
+                state.output_tokens,
+                estimate_cost_inr(state.input_tokens, state.output_tokens),
+            )        
+            if has_token_budget_left:
+                state.stop("final_answer")
+            unsafe_reason = find_unsafe_content(response.text or "")
+            if unsafe_reason:
+                logger.warning("Reply blocked by output filter | reason=%s", unsafe_reason)
+                raise AgentStopped("unsafe_reply", "Reply blocked by output filter.")
+            logger.debug("[5] ROUND %s | FINAL ANSWER | %r", state.iteration, mask_pii(response.text or ""))
             return response.text
 
-        contents.append(response.candidates[0].content)
-        results = await run_tool_calls(calls, tool_by_name)
-        logger.debug("[6] ROUND %s | tool results | %s | %s", round_number, shape(results), results)
+        # Do not run tools or ask Gemini again after this response uses up the
+        # budget. The response itself may be the one that reaches the limit.
+        if not has_token_budget_left:
+            logger.error(
+                "Token budget reached | tokens_used=%s | limit=%s",
+                state.tokens_used,
+                state.max_tokens,
+            )
+            break
 
+        state.messages.append(response.candidates[0].content)
+        # Only run each exact tool request once during this conversation.
+        # A repeated request gets an error result so Gemini can recover without
+        # accidentally repeating a real action such as saving a booking.
+        results_by_index = {}
+        new_calls = []
+        new_call_indexes = []
+        for index, call in enumerate(calls):
+            if state.record_tool_call(call.name, call.args, allow_repeat=call.name in READ_TOOL_NAMES):
+                new_calls.append(call)
+                new_call_indexes.append(index)
+            else:
+                logger.warning(
+                    "[tool] REPEATED | name=%s | args=%s",
+                    call.name,
+                    call.args,
+                )
+                results_by_index[index] = {
+                    "ok": False,
+                    "error_code": "REPEATED_TOOL_CALL",
+                    "hint": (
+                        "You already made this exact tool request. Review its "
+                        "previous result, or ask the customer for different information."
+                    ),
+                }
+
+        new_results = await run_tool_calls(new_calls, tool_by_name)
+        for index, result in zip(new_call_indexes, new_results):
+            results_by_index[index] = result
+        results = [results_by_index[index] for index in range(len(calls))]
+        logger.debug("[6] ROUND %s | tool results | %s | %s", state.iteration, shape(results), mask_pii(str(results)))
         parts = [
             types.Part.from_function_response(
                 name=call.name, response={"result": result}
             )
             for call, result in zip(calls, results)
         ]
-        contents.append(types.Content(role="user", parts=parts))
-        logger.debug("[7] ROUND %s | conversation now | %s", round_number, describe(contents))
+        state.messages.append(types.Content(role="user", parts=parts))
+        logger.debug("[7] ROUND %s | conversation now | %s", state.iteration, describe(state.messages))
 
-    logger.error("Gave up after %s rounds without a final answer", MAX_TOOL_ROUNDS)
-    raise RuntimeError("Too many tool rounds without a final answer.")
+    logger.error(
+        "Stopped after %s rounds | stop_reason=%s | tokens_used=%s",
+        state.iteration,
+        state.stop_reason,
+        state.tokens_used,
+    )
+    if state.stop_reason == "budget_exceeded":
+        raise AgentStopped("budget_exceeded", "Agent token budget exceeded.")
+    if state.stop_reason == "timeout":
+        raise AgentStopped("timeout", "Agent took too long.")
+    raise AgentStopped("max_iterations", "Too many tool rounds without a final answer.")

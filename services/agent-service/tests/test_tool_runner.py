@@ -1,6 +1,9 @@
 import asyncio
 import time
+import asyncio
+from types import SimpleNamespace
 
+from app import tool_runner
 from app.tool_runner import run_tool_calls
 
 
@@ -34,7 +37,6 @@ def test_runs_tools_in_parallel():
     assert [r["x"] for r in results] == ["a", "b"]
     assert elapsed < 0.9
 
-
 def test_unknown_and_broken_tools_return_errors():
     calls = [
         FakeCall("quick_tool", {"x": "a"}),
@@ -45,3 +47,15 @@ def test_unknown_and_broken_tools_return_errors():
     assert results[0]["ok"] is True
     assert results[1]["error_code"] == "UNKNOWN_TOOL"
     assert results[2]["error_code"] == "TOOL_FAILED"
+
+def test_slow_tool_times_out(monkeypatch):
+    async def slow_tool():
+        await asyncio.sleep(5)
+        return {"ok": True}
+
+    monkeypatch.setattr(tool_runner, "TOOL_TIMEOUT_SECONDS", 0.1)
+    call = SimpleNamespace(name="slow_tool", args=None)
+
+    result = asyncio.run(tool_runner.run_one_tool(call, {"slow_tool": slow_tool}))
+
+    assert result["error_code"] == "TOOL_TIMEOUT"

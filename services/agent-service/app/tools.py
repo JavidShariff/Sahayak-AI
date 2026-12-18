@@ -1,16 +1,30 @@
 from pydantic import BaseModel, ValidationError, field_validator
+import sqlite3
 
+from app import db
+
+PENDING_BOOKINGS = {}  # phone -> the booking waiting for the customer's "yes"
 
 WEEKDAYS = {
     "monday", "tuesday", "wednesday", "thursday",
     "friday", "saturday", "sunday",
 }
+
+def _get_booked_times(day: str) -> set:
+    connection = db.get_connection()
+    try:
+        rows = connection.execute(
+            "SELECT time FROM bookings WHERE day = ?",
+            (day,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return {row[0] for row in rows}
+
 SLOTS = {
         "saturday": ["5:30 PM", "6:15 PM"],
         "monday": ["10:00 AM", "11:30 AM"],
 }
-
-BOOKINGS = []
 
 class AvailabilityArgs(BaseModel):
     day:str
@@ -50,11 +64,14 @@ def check_availability(day: str, service: str) -> dict:
             "hint":"Ask the customer for a weekday like 'Saturday' and a clinic service.",
         }
 
+    booked = _get_booked_times(args.day)
+    free_slots = [slot for slot in SLOTS.get(args.day, []) if slot not in booked]
+
     return {
         "ok": True,
         "day": args.day,
         "service": args.service,
-        "free_slots": SLOTS.get(args.day, []),
+        "free_slots": free_slots,
     }
 
 class BookingArgs(AvailabilityArgs):
@@ -100,12 +117,21 @@ def book_appointment(day: str, time: str, service: str, patient_name: str) -> di
             "hint": "Use check_availability and offer the customer one of the free slots.",
         }
 
-    if any(b["day"] == args.day and b["time"] == chosen_time for b in BOOKINGS):
+    connection = db.get_connection()
+    try:
+        connection.execute(
+            "INSERT INTO bookings (day, time, service, patient_name) VALUES (?, ?, ?, ?)",
+            (args.day, chosen_time, args.service, args.patient_name),
+        )
+        connection.commit()
+    except sqlite3.IntegrityError:
         return {
             "ok": False,
             "error_code": "SLOT_TAKEN",
             "hint": "That slot was just booked. Offer the customer another free slot.",
         }
+    finally:
+        connection.close()
 
     booking = {
         "day": args.day,
@@ -113,8 +139,79 @@ def book_appointment(day: str, time: str, service: str, patient_name: str) -> di
         "service": args.service,
         "patient_name": args.patient_name,
     }
-    BOOKINGS.append(booking)
     return {"ok": True, "booking": booking}
+
+def request_booking(phone: str, day: str, time: str, service: str, patient_name: str) -> dict:
+    """Ask for a booking, but do NOT save it yet. Wait for the customer's yes."""
+    try:
+        args = BookingArgs(day=day, time=time, service=service, patient_name=patient_name)
+    except ValidationError:
+        return {
+            "ok": False,
+            "error_code": "INVALID_ARGUMENTS",
+            "hint": "Ask the customer for the day, time, service and their name.",
+        }
+
+    chosen_time = args.time.upper()
+
+    if chosen_time not in SLOTS.get(args.day, []):
+        return {
+            "ok": False,
+            "error_code": "SLOT_NOT_AVAILABLE",
+            "hint": "Use check_availability and offer the customer one of the free slots.",
+        }
+
+    connection = db.get_connection()
+    try:
+        already_booked = connection.execute(
+            "SELECT 1 FROM bookings WHERE day = ? AND time = ?",
+            (args.day, chosen_time),
+        ).fetchone()
+    finally:
+        connection.close()
+
+    if already_booked:
+        return {
+            "ok": False,
+            "error_code": "SLOT_TAKEN",
+            "hint": "That slot is already booked. Offer the customer another free slot.",
+        }
+
+    PENDING_BOOKINGS[phone] = {
+        "day": args.day,
+        "time": chosen_time,
+        "service": args.service,
+        "patient_name": args.patient_name,
+    }
+    return {
+        "ok": True,
+        "status": "waiting_for_customer_yes",
+        "details": PENDING_BOOKINGS[phone],
+        "hint": "Repeat these details to the customer and ask them to reply yes to confirm.",
+    }
+
+def confirm_pending_booking(phone: str) -> dict:
+    """Called by OUR app after the customer says yes. Never given to the model."""
+    note = PENDING_BOOKINGS.get(phone)
+
+    if note is None:
+        return {
+            "ok": False,
+            "error_code": "NOTHING_TO_CONFIRM",
+            "hint": "There is no waiting booking. Ask the customer what they want to book.",
+        }
+
+    result = book_appointment(
+        day=note["day"],
+        time=note["time"],
+        service=note["service"],
+        patient_name=note["patient_name"],
+    )
+
+    if result["ok"] or result["error_code"] == "SLOT_TAKEN":
+        PENDING_BOOKINGS.pop(phone, None)
+
+    return result
 
 def get_services_and_prices() -> dict:
     """List the services the clinic offers and what each one costs in rupees.
@@ -155,27 +252,35 @@ def cancel_appointment(day: str, time: str, patient_name: str) -> dict:
             "error_code": "INVALID_ARGUMENTS",
             "hint": "Ask the customer for the day, time and their name.",
         }
-    
-    booking_to_cancel = next(
-        (b for b in BOOKINGS if b["day"] == args.day and b["time"] == args.time and b["patient_name"].lower() == args.patient_name.lower()),
-        None
-    )
 
-    if not booking_to_cancel:
+    chosen_time = args.time.upper()
+
+    connection = db.get_connection()
+    try:
+        cursor = connection.execute(
+            "DELETE FROM bookings WHERE day = ? AND time = ? AND lower(patient_name) = lower(?)",
+            (args.day, chosen_time, args.patient_name),
+        )
+        connection.commit()
+        deleted = cursor.rowcount
+    finally:
+        connection.close()
+
+    if deleted == 0:
         return {
             "ok": False,
             "error_code": "BOOKING_NOT_FOUND",
             "hint": "The specified booking was not found.",
         }
 
-    BOOKINGS.remove(booking_to_cancel)
-
     return {
         "ok": True,
-        "cancelled": booking_to_cancel
+        "cancelled": {
+            "day": args.day,
+            "time": chosen_time,
+            "patient_name": args.patient_name,
+        },
     }
-
-LEADS = []
 
 BUSINESS_INFO = {
     "name": "Javid's Dental Clinic",
@@ -233,28 +338,72 @@ def create_lead(name: str, phone: str, interest: str) -> dict:
             "error_code":"INVALID_ARGUMENTS",
             "hint":"Ask the customer for their name, a 10-digit phone number and their interest."
         }
-    lead = next((l for l in LEADS if l["phone"] == args.phone),None)
-    if lead:
+    connection = db.get_connection()
+    try:
+        connection.execute(
+            "INSERT INTO leads (name, phone, interest) VALUES (?, ?, ?)",
+            (args.name, args.phone, args.interest),
+        )
+        connection.commit()
+    except sqlite3.IntegrityError:
+        row = connection.execute(
+            "SELECT name, phone, interest FROM leads WHERE phone = ?",
+            (args.phone,),
+        ).fetchone()
         return {
-            "ok":True,
-            "already_exists":True,
-            "lead":lead
+            "ok": True,
+            "already_exists": True,
+            "lead": {"name": row[0], "phone": row[1], "interest": row[2]},
         }
-    lead = {
-        "name":args.name,
-        "phone":args.phone,
-        "interest":args.interest
-    }
-    
-    LEADS.append(lead)
+    finally:
+        connection.close()
 
     return {
-        "ok":True,
-        "already_exists":False,
-        "lead":lead
+        "ok": True,
+        "already_exists": False,
+        "lead": {"name": args.name, "phone": args.phone, "interest": args.interest},
     }
 
-CHECK_AVAILABILITY_DEFINITION = {
+def make_customer_tools(customer_phone: str) -> list:
+    def save_lead(name: str, interest: str) -> dict:
+        """Save a lead for the customer who is chatting right now.
+
+        Use this when the customer shows interest in a service and gives their name.
+        Do not use it to book an appointment or check free slots.
+        Do not ask the customer for a phone number; it is added automatically.
+
+        Args:
+            name: the customer's name.
+            interest: the service the customer is interested in.
+        """
+        return create_lead(name=name, phone=customer_phone, interest=interest)
+
+    def request_appointment(day: str, time: str, service: str, patient_name: str) -> dict:
+        """Ask to book a slot for the customer who is chatting right now.
+
+        Use this after the customer has chosen a specific free slot and given their name.
+        This does NOT book anything yet. After calling it, repeat the day, time,
+        service and name to the customer and ask them to reply yes to confirm.
+        Do not use it to look up slots; use check_availability for that.
+        Do not ask for a phone number; it is added automatically.
+
+        Args:
+            day: Day of the week, like 'Saturday'.
+            time: The exact slot time, like '6:15 PM'. Must be a free slot.
+            service: Clinic service, like 'root canal consultation'.
+            patient_name: The patient's name.
+        """
+        return request_booking(
+            phone=customer_phone,
+            day=day,
+            time=time,
+            service=service,
+            patient_name=patient_name,
+        )
+
+    return [save_lead, request_appointment]
+
+CHECK_AVAILABILITY_DEFINITION = { 
     "name": "check_availability",
     "description": (
         "Check which appointment slots are free on a given day for a clinic "
@@ -276,3 +425,6 @@ CHECK_AVAILABILITY_DEFINITION = {
         "required": ["day", "service"],
     },
 }
+
+READ_TOOLS = [check_availability, get_services_and_prices, get_business_info]
+WRITE_TOOLS = [book_appointment, cancel_appointment, create_lead]
