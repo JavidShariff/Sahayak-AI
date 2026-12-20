@@ -15,6 +15,9 @@ STOP_REPLIES = {
         "I can't advise on medicines or doses. The doctor will guide you "
         "during your visit. Our clinic team will contact you shortly."
     ),
+    "unsafe_input": (
+        "I can only help with this clinic's services, prices, timings and appointments. Would you like me to connect you with our clinic team?"
+    ),
 }
 
 DEFAULT_STOP_REPLY = "Sorry, something went wrong. Our clinic team will help you shortly."

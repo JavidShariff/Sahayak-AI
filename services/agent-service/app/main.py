@@ -1,3 +1,4 @@
+import utils.session
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from app.agent_core.memory import add_turn, get_history
@@ -10,6 +11,7 @@ from app.tools import (
     confirm_pending_booking,
     make_customer_tools,
 )
+from app.agent_core.slots import clear_slots
 from app.agent_core.replies import friendly_reply
 from app.agent_core.state import AgentStopped
 
@@ -77,6 +79,7 @@ async def chat(request: ChatRequest):
             return {"reply": confirmation_reply(result)}
         if answer in NO_WORDS:
             PENDING_BOOKINGS.pop(request.phone, None)
+            clear_slots(request.phone)
             return {"reply": "Okay, I have not booked anything. How else can I help?"}
 
     tools = READ_TOOLS + make_customer_tools(request.phone)

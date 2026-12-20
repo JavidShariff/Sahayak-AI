@@ -2,6 +2,7 @@ import logging
 from app.agent_core.state import AgentState,AgentStopped
 from google import genai
 from google.genai import types
+from app.agent_core.critic import critique
 from app.agent_core.output_filter import find_unsafe_content
 from app.agent_core.pii import mask_pii
 from app.agent_core.cost import estimate_cost_inr
@@ -10,6 +11,7 @@ from app.agent_core.policy import SYSTEM_INSTRUCTION
 from app.retry import call_with_retries, call_with_retries_async, is_temporary_error
 from app.tool_runner import run_tool_calls
 from app.tools import READ_TOOLS
+from app.agent_core.input_filter import find_injection
 
 READ_TOOL_NAMES = {tool.__name__ for tool in READ_TOOLS}
 
@@ -64,11 +66,16 @@ async def ask_gemini_async(
         prompt: str,
         tools: list | None = None,
         history: list[tuple[str, str]] | None = None,
+        usage_out:dict | None = None,
         ) -> str:
     if not config.GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY is missing. Add it to your .env file.")
 
     logger.debug("[1] START | prompt=%r | tools=%s", mask_pii(prompt), [t.__name__ for t in (tools or [])])
+    injection = find_injection(prompt)
+    if injection:
+        logger.warning("Input blocked by input filter | reason=%s", injection)
+        raise AgentStopped("unsafe_input", "Message blocked by input filter.")
     client = genai.Client(
         api_key=config.GEMINI_API_KEY,
         http_options=types.HttpOptions(timeout=10000),
@@ -95,9 +102,11 @@ async def ask_gemini_async(
         max_tokens=MAX_TOKENS_PER_RUN,
     )
 
+    evidence: list[str] = []  # what the tools returned, for the critic
+    critic_retry_used = False   
     while state.next_iteration():
         logger.debug("[3] ROUND %s | sending to Gemini | %s", state.iteration, describe(state.messages))
-
+ 
         response = await call_with_retries_async(
             lambda: client.aio.models.generate_content(
                 model=config.GEMINI_MODEL,
@@ -114,6 +123,10 @@ async def ask_gemini_async(
             raise RuntimeError("Gemini did not return token usage; cannot enforce the token budget.")
         has_token_budget_left = state.record_token_usage(usage.total_token_count)
         state.record_split_usage(usage.prompt_token_count, usage.candidates_token_count)
+        if usage_out is not None:
+            usage_out["input_tokens"] = state.input_tokens
+            usage_out["output_tokens"] = state.output_tokens
+            usage_out["cost_inr"] = estimate_cost_inr(state.input_tokens, state.output_tokens)
         logger.debug(
             "[usage] tokens_this_request=%s | tokens_this_run=%s | limit=%s",
             usage.total_token_count,
@@ -129,6 +142,41 @@ async def ask_gemini_async(
             [(c.name, c.args, shape(c.args)) for c in calls],
         )
         if not calls:
+            if evidence:
+                try:
+                    verdict, critic_in, critic_out = await critique(
+                        mask_pii("\n".join(evidence)), response.text or ""
+                    )
+                except Exception:
+                    logger.exception("Critic failed; handing over to a human")
+                    raise AgentStopped("unsafe_reply", "Critic unavailable.")
+                state.record_token_usage(critic_in + critic_out)
+                state.record_split_usage(critic_in, critic_out)
+                logger.info(
+                    "Critic checked | ok=%s | in=%s out=%s | reason=%s",
+                    verdict.ok, critic_in, critic_out, verdict.reason,
+                )
+                if usage_out is not None:
+                    usage_out["input_tokens"] = state.input_tokens
+                    usage_out["output_tokens"] = state.output_tokens
+                    usage_out["cost_inr"] = estimate_cost_inr(state.input_tokens, state.output_tokens)
+                if not verdict.ok:
+                    logger.warning("Critic rejected the draft | reason=%s", verdict.reason)
+                    if critic_retry_used:
+                        raise AgentStopped("unsafe_reply", "Reply blocked by critic.")
+                    critic_retry_used = True
+                    state.messages.append(response.candidates[0].content)
+                    state.messages.append(
+                        types.Content(
+                            role="user",
+                            parts=[types.Part(text=(
+                                f"Your draft was rejected: {verdict.reason} "
+                                "Rewrite it using only facts from the tool results. "
+                                "If the tool results do not say it, do not claim it."
+                            ))],
+                        )
+                    )
+                    continue
             logger.info(
                 "Run finished | input=%s output=%s | est_cost_inr=%.4f",
                 state.input_tokens,
@@ -185,6 +233,7 @@ async def ask_gemini_async(
             results_by_index[index] = result
         results = [results_by_index[index] for index in range(len(calls))]
         logger.debug("[6] ROUND %s | tool results | %s | %s", state.iteration, shape(results), mask_pii(str(results)))
+        evidence.append(str(results))
         parts = [
             types.Part.from_function_response(
                 name=call.name, response={"result": result}

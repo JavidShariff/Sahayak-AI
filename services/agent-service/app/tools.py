@@ -1,6 +1,7 @@
 from pydantic import BaseModel, ValidationError, field_validator
 import sqlite3
-
+from app.slot_tools import make_slot_tools
+from app.agent_core.slots import clear_slots, update_slots
 from app import db
 
 PENDING_BOOKINGS = {}  # phone -> the booking waiting for the customer's "yes"
@@ -210,6 +211,7 @@ def confirm_pending_booking(phone: str) -> dict:
 
     if result["ok"] or result["error_code"] == "SLOT_TAKEN":
         PENDING_BOOKINGS.pop(phone, None)
+        clear_slots(phone)
 
     return result
 
@@ -378,11 +380,19 @@ def make_customer_tools(customer_phone: str) -> list:
         """
         return create_lead(name=name, phone=customer_phone, interest=interest)
 
-    def request_appointment(day: str, time: str, service: str, patient_name: str) -> dict:
+    def request_appointment(
+        day: str = "",
+        time: str = "",
+        service: str = "",
+        patient_name: str = "",
+    ) -> dict:
         """Ask to book a slot for the customer who is chatting right now.
 
         Use this after the customer has chosen a specific free slot and given their name.
-        This does NOT book anything yet. After calling it, repeat the day, time,
+        Pass only what the customer actually said; leave the rest empty. Details saved
+        earlier in this chat are used automatically. If something is missing, the result
+        tells you what to ask the customer; never guess it.
+        This does NOT book anything yet. After it succeeds, repeat the day, time,
         service and name to the customer and ask them to reply yes to confirm.
         Do not use it to look up slots; use check_availability for that.
         Do not ask for a phone number; it is added automatically.
@@ -393,15 +403,28 @@ def make_customer_tools(customer_phone: str) -> list:
             service: Clinic service, like 'root canal consultation'.
             patient_name: The patient's name.
         """
-        return request_booking(
-            phone=customer_phone,
+        form = update_slots(
+            customer_phone,
             day=day,
             time=time,
             service=service,
             patient_name=patient_name,
         )
+        if not form.is_complete():
+            return {
+                "ok": False,
+                "error_code": "MISSING_DETAILS",
+                "hint": "Ask the customer for: " + ", ".join(form.missing()) + ".",
+            }
+        return request_booking(
+            phone=customer_phone,
+            day=form.day,
+            time=form.time,
+            service=form.service,
+            patient_name=form.patient_name,
+        )
 
-    return [save_lead, request_appointment]
+    return [save_lead, request_appointment,*make_slot_tools(customer_phone)]
 
 CHECK_AVAILABILITY_DEFINITION = { 
     "name": "check_availability",
